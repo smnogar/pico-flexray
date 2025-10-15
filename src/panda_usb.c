@@ -166,6 +166,9 @@ static bool handle_control_read(uint8_t rhport, tusb_control_request_t const *re
     uint8_t response_data[64] = {0};
     uint16_t response_len = 0;
 
+    struct can_health_t * can_health = NULL;
+    struct health_t * health = NULL;
+
     switch (request->bRequest)
     {
     case PANDA_GET_HW_TYPE:
@@ -196,7 +199,7 @@ static bool handle_control_read(uint8_t rhport, tusb_control_request_t const *re
         break;
 
     case PANDA_GET_CAN_HEALTH_STATS:
-        struct can_health_t * can_health = (struct can_health_t*)response_data;
+        can_health = (struct can_health_t*)response_data;
         can_health->can_speed = 0;
         can_health->can_data_speed = 0;
         can_health->canfd_enabled = 0;
@@ -220,7 +223,7 @@ static bool handle_control_read(uint8_t rhport, tusb_control_request_t const *re
     // break;
 
     case PANDA_GET_HEALTH_PACKET:
-        struct health_t * health = (struct health_t*)response_data;
+        health = (struct health_t*)response_data;
         health->heartbeat_lost_pkt = 0;
         health->power_save_enabled_pkt = 0;
         health->alternative_experience_pkt = 0;
