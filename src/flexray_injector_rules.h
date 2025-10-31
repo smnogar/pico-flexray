@@ -30,7 +30,7 @@ static const trigger_rule_t INJECT_TRIGGERS[] = {
 		.e2e_init_value = 0xd6,
 		.replace_offset = 2,
 		.replace_len = 14,
-		.direction = INJECT_DIRECTION_TO_ECU,
+		.direction = INJECT_DIRECTION_TO_VEHICLE,
 	},
 };
 
