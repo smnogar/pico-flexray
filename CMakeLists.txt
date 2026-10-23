@@ -15,9 +15,9 @@ if(WIN32)
 else()
     set(USERHOME $ENV{HOME})
 endif()
-set(sdkVersion 2.1.1)
+set(sdkVersion 2.2.0)
 set(toolchainVersion 14_2_Rel1)
-set(picotoolVersion 2.1.1)
+set(picotoolVersion 2.2.0-a4)
 set(picoVscode ${USERHOME}/.pico-sdk/cmake/pico-vscode.cmake)
 if (EXISTS ${picoVscode})
     include(${picoVscode})
@@ -37,7 +37,6 @@ pico_sdk_init()
 
 add_executable(pico_flexray
      src/main.c
-     src/replay_frame.c
      src/flexray_frame.c
      src/panda_usb.c
      src/usb_descriptors.c
@@ -56,7 +55,6 @@ pico_set_program_version(pico_flexray "0.1")
 # Generate PIO header
 pico_generate_pio_header(pico_flexray 
     ${CMAKE_CURRENT_LIST_DIR}/src/flexray_bss_streamer.pio
-    ${CMAKE_CURRENT_LIST_DIR}/src/flexray_replay_q8_frame.pio
     ${CMAKE_CURRENT_LIST_DIR}/src/flexray_forwarder_with_injector.pio
     )
 
