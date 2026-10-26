@@ -198,6 +198,41 @@ void setup_pins(void)
 	gpio_set_dir(LED_PIN, GPIO_OUT);
 }
 
+// Injector statistics are sent to the host as a FlexRay-format frame on its own source
+// (openpilot bus 6), so they are logged alongside the car's frames.
+// Payload: 8 little-endian uint16 counters, wrapping, in injector_stats_t order.
+#define PICO_STATS_FRAME_ID 0x7F0
+#define PICO_STATS_PERIOD_MS 100
+
+static void push_injector_stats_frame(void)
+{
+    static uint8_t cycle = 0;
+    injector_stats_t st;
+    injector_get_stats(&st);
+    const uint32_t counters[8] = {st.injected, st.from_host, st.held, st.passthrough,
+                                  st.skipped_busy, st.superseded, st.no_template, st.queue_overflow};
+
+    uint8_t raw[5 + 16 + 3] = {0};
+    raw[0] = (uint8_t)(0x20 | ((PICO_STATS_FRAME_ID >> 8) & 0x07));  // not a null frame
+    raw[1] = (uint8_t)(PICO_STATS_FRAME_ID & 0xFF);
+    raw[2] = (uint8_t)(8u << 1);  // 8 payload words
+    uint16_t hcrc = calculate_flexray_header_crc(raw);
+    raw[2] |= (uint8_t)((hcrc >> 10) & 0x01);
+    raw[3] = (uint8_t)((hcrc >> 2) & 0xFF);
+    raw[4] = (uint8_t)(((hcrc & 0x03) << 6) | (cycle & 0x3F));
+    cycle = (uint8_t)((cycle + 1u) & 0x3F);
+    for (int i = 0; i < 8; i++) {
+        raw[5 + 2 * i] = (uint8_t)(counters[i] & 0xFF);
+        raw[6 + 2 * i] = (uint8_t)((counters[i] >> 8) & 0xFF);
+    }
+    fix_flexray_frame_crc(raw, sizeof(raw));
+
+    flexray_frame_t frame;
+    if (parse_frame_from_slice(raw, sizeof(raw), FROM_PICO, &frame)) {
+        (void)panda_flexray_fifo_push(&frame);
+    }
+}
+
 int main(void)
 {
     setup_pins();
@@ -226,6 +261,7 @@ int main(void)
     printf("Actual system clock: %lu Hz\n", clock_get_hz(clk_sys));
     printf("\n--- FlexRay Continuous Streaming Bridge (Forwarder Mode) ---\n");
 
+    injector_early_init();
     multicore_launch_core1(core1_entry);
     sleep_ms(500);
 
@@ -242,6 +278,7 @@ int main(void)
 
 	absolute_time_t next_stats_print_time = make_timeout_time_ms(5000);
 	absolute_time_t next_led_toggle_time = make_timeout_time_ms(500);
+	absolute_time_t next_injector_stats_time = make_timeout_time_ms(PICO_STATS_PERIOD_MS);
 	bool led_on = false;
     // Track previous len_ok to compute parsed-frames FPS
     uint32_t prev_total = 0;
@@ -256,6 +293,11 @@ int main(void)
 			led_on = !led_on;
 			gpio_put(LED_PIN, led_on);
 		}
+        if (time_reached(next_injector_stats_time))
+        {
+            next_injector_stats_time = delayed_by_ms(next_injector_stats_time, PICO_STATS_PERIOD_MS);
+            push_injector_stats_frame();
+        }
         if (time_reached(next_stats_print_time))
         {
             next_stats_print_time = make_timeout_time_ms(5000);

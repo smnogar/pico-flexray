@@ -4,6 +4,7 @@
 #include "flexray_frame.h"
 #include "hardware/pio.h"
 #include "hardware/clocks.h"
+#include "hardware/sync.h"
 
 
 #include "flexray_forwarder_with_injector.pio.h"
@@ -65,41 +66,76 @@ static volatile uint32_t host_override_tail = 0;
 static host_override_t host_overrides[HOST_OVERRIDE_CAP];
 static volatile bool injector_enabled = true;
 
+// The host queue is written from the USB task on core 0 and consumed by the header IRQ
+// on core 1; the same lock guards the target templates, which core 0 refreshes from
+// captured frames while core 1 patches them for injection.
+static spin_lock_t *injector_lock;
+
+// If the host has not supplied a fresh command for a slot, re-inject the last one for
+// up to this many slots instead of letting the original frame through. The original
+// frame is a different command (for the BMW ACC frame, "steering not requested"), and
+// passing it for a single slot makes the EPS start handing back. After this many slots
+// the original frame passes again, e.g. once openpilot stops sending.
+#define HOLD_LAST_MAX_SLOTS 3
+
+static injector_stats_t injector_stats;
+
+typedef struct {
+    uint8_t valid;
+    uint8_t held_slots;
+    uint8_t data[MAX_FRAME_PAYLOAD_BYTES + 8];
+} last_override_t;
+static last_override_t last_overrides[NUM_TRIGGER_RULES];
+
 static inline bool host_override_push(uint16_t id, uint8_t mask, uint8_t base, uint16_t len, const uint8_t *bytes)
 {
+    uint32_t save = spin_lock_blocking(injector_lock);
     uint32_t next_head = (host_override_head + 1u) % HOST_OVERRIDE_CAP;
     if (next_head == host_override_tail) {
         // drop oldest on overflow
         host_override_tail = (host_override_tail + 1u) % HOST_OVERRIDE_CAP;
+        injector_stats.queue_overflow++;
     }
     host_override_t *slot = &host_overrides[host_override_head];
     slot->id = id;
     slot->mask = mask;
     slot->base = base;
-    slot->len = len;
     if (len > sizeof(slot->data)) len = sizeof(slot->data);
+    slot->len = len;
     memcpy(slot->data, bytes, len);
-    __atomic_store_n(&slot->valid, 1, __ATOMIC_RELEASE);
+    slot->valid = 1;
     host_override_head = next_head;
+    spin_unlock(injector_lock, save);
     return true;
 }
 
+// Newest wins: take the most recent matching command and drop everything queued before
+// it, so a slot always carries the freshest command rather than the oldest queued one.
 static inline bool host_override_try_pop_for(uint16_t id, uint8_t cycle_count, uint8_t *out)
 {
-    uint32_t t = host_override_tail;
-    while (t != host_override_head) {
+    uint32_t save = spin_lock_blocking(injector_lock);
+    int32_t newest = -1;
+    uint32_t matched = 0;
+    for (uint32_t t = host_override_tail; t != host_override_head; t = (t + 1u) % HOST_OVERRIDE_CAP) {
         host_override_t *slot = &host_overrides[t];
-        uint8_t v = __atomic_load_n(&slot->valid, __ATOMIC_ACQUIRE);
-        if (v && slot->id == id && (uint8_t)(cycle_count & slot->mask) == slot->base) {
-            memcpy(out, slot->data, slot->len);
-            // invalidate and advance tail to this+1
-            slot->valid = 0;
-            host_override_tail = (t + 1u) % HOST_OVERRIDE_CAP;
-            return true;
+        if (slot->valid && slot->id == id && (uint8_t)(cycle_count & slot->mask) == slot->base) {
+            newest = (int32_t)t;
+            matched++;
         }
-        t = (t + 1u) % HOST_OVERRIDE_CAP;
     }
-    return false;
+    if (newest < 0) {
+        spin_unlock(injector_lock, save);
+        return false;
+    }
+    host_override_t *slot = &host_overrides[newest];
+    memcpy(out, slot->data, slot->len);
+    for (uint32_t t = host_override_tail; t != (uint32_t)(newest + 1) % HOST_OVERRIDE_CAP; t = (t + 1u) % HOST_OVERRIDE_CAP) {
+        host_overrides[t].valid = 0;
+    }
+    host_override_tail = (uint32_t)(newest + 1) % HOST_OVERRIDE_CAP;
+    injector_stats.superseded += matched - 1u;
+    spin_unlock(injector_lock, save);
+    return true;
 }
 
 static inline int find_cache_slot_for_id(uint16_t id, uint8_t cycle_count) {
@@ -124,9 +160,11 @@ void try_cache_last_target_frame(uint16_t frame_id, uint8_t cycle_count, uint16_
     if (frame_len > sizeof(TEMPLATES[slot].data)) {
         return;
     }
+    uint32_t save = spin_lock_blocking(injector_lock);
     memcpy(TEMPLATES[slot].data, captured_bytes, frame_len);
     TEMPLATES[slot].len = (uint16_t)frame_len;
     TEMPLATES[slot].valid = 1;
+    spin_unlock(injector_lock, save);
 }
 
 static void fix_cycle_count(uint8_t *full_frame, uint8_t cycle_count)
@@ -172,6 +210,15 @@ static void inject_frame(uint8_t *full_frame, uint16_t injector_payload_length, 
         return;
     }
 
+    // Never re-arm a running channel or stack a frame behind stale FIFO data: the
+    // forwarder would start injecting at the wrong edge and garble the bus. Skipping
+    // lets the original frame through for this slot, which is the safe fallback.
+    if (dma_channel_is_busy((uint)dma_chan) || !pio_sm_is_tx_fifo_empty(pio_forwarder_with_injector, sm)) {
+        injector_stats.skipped_busy++;
+        return;
+    }
+
+    injector_stats.injected++;
     pio_sm_put(pio_forwarder_with_injector, sm, injector_payload_length - 1);
     dma_channel_set_read_addr((uint)dma_chan, (const void *)full_frame, false);
     dma_channel_set_trans_count((uint)dma_chan, (injector_payload_length + 3) / 4, true);
@@ -200,18 +247,34 @@ bool __time_critical_func(prepare_inject_frame)(uint16_t frame_id, uint8_t cycle
         frame_template_t *tpl = &TEMPLATES[target_slot];
         uint8_t *tpl_payload = tpl->data + 5;
         if (!tpl->valid || tpl->len < 8) {
+            injector_stats.no_template++;
             continue;
         }
 
-        bool has_data = host_override_try_pop_for(rule->target_id, cycle_count, replace_bytes);
-        if (!has_data) {
+        last_override_t *last = &last_overrides[i];
+        if (host_override_try_pop_for(rule->target_id, cycle_count, replace_bytes)) {
+            memcpy(last->data, replace_bytes, rule->replace_len);
+            last->valid = 1;
+            last->held_slots = 0;
+            injector_stats.from_host++;
+        } else if (last->valid && last->held_slots < HOLD_LAST_MAX_SLOTS) {
+            memcpy(replace_bytes, last->data, rule->replace_len);
+            last->held_slots++;
+            injector_stats.held++;
+        } else {
+            last->valid = 0;
+            injector_stats.passthrough++;
             continue;
         }
 
+        uint32_t save = spin_lock_blocking(injector_lock);
         memcpy(tpl_payload + rule->replace_offset, replace_bytes, rule->replace_len);
-        fix_e2e_payload(tpl_payload + rule->e2e_offset, rule->e2e_init_value, rule->e2e_len);
+        if (rule->e2e_len != 0) {
+            fix_e2e_payload(tpl_payload + rule->e2e_offset, rule->e2e_init_value, rule->e2e_len);
+        }
         fix_cycle_count(tpl->data, cycle_count);
         fix_flexray_frame_crc(tpl->data, tpl->len);
+        spin_unlock(injector_lock, save);
 
         prepared_injection.data = tpl->data;
         prepared_injection.len = tpl->len;
@@ -325,4 +388,18 @@ void setup_forwarder_with_injector(PIO pio,
     flexray_forwarder_with_injector_program_init(pio, sm_forwarder_with_injector_to_fr4, offset, rx_pin_from_fr3, tx_pin_to_fr4);
     flexray_forwarder_with_injector_program_init(pio, sm_forwarder_with_injector_to_fr3, offset, rx_pin_from_fr4, tx_pin_to_fr3);
     setup_dma();
+}
+
+void injector_early_init(void)
+{
+    if (injector_lock == NULL) {
+        injector_lock = spin_lock_init(spin_lock_claim_unused(true));
+    }
+}
+
+void injector_get_stats(injector_stats_t *out)
+{
+    // single 32-bit fields written by one core and read by the other; a slightly torn
+    // snapshot across fields is fine for monitoring
+    *out = injector_stats;
 }

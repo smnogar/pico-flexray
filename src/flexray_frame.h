@@ -18,6 +18,8 @@
 #define FROM_FR3 (1u << 1)  // 0b0010
 #define FROM_FR4 (1u << 0)  // 0b0001
 #define FROM_UNKNOWN 0
+// Not a bus: frames the pico generates itself (injector statistics)
+#define FROM_PICO 0x10
 
 // FlexRay frame structure definition based on specification
 typedef struct

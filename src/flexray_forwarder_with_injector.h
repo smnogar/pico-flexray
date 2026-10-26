@@ -5,6 +5,23 @@
 #include <stdbool.h>
 #include "hardware/pio.h"
 
+// Running counters, reported to the host periodically (see main.c)
+typedef struct {
+    uint32_t injected;        // frames armed for injection
+    uint32_t from_host;       // slots that used a fresh host command
+    uint32_t held;            // slots that re-used the last host command
+    uint32_t passthrough;     // trigger slots where the original frame went through
+    uint32_t skipped_busy;    // injections skipped: DMA busy or stale FIFO data
+    uint32_t superseded;      // queued host commands replaced by a newer one
+    uint32_t no_template;     // trigger slots without a captured target template
+    uint32_t queue_overflow;  // host commands dropped because the queue was full
+} injector_stats_t;
+
+void injector_get_stats(injector_stats_t *out);
+
+// Claim the cross-core lock. Call before core 1 starts the streams.
+void injector_early_init(void);
+
 // Cache a frame's raw bytes (header+payload+CRC) when rules match
 void try_cache_last_target_frame(uint16_t frame_id, uint8_t cycle_count, uint16_t frame_length, uint8_t *captured_bytes);
 
